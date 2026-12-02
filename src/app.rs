@@ -24,6 +24,9 @@ const MIN_PLAYBACK_RATE: f64 = 0.1;
 const MAX_PLAYBACK_RATE: f64 = 100.0;
 const AUDIO_VOLUME_DEFAULT_PERCENT: u16 = 100;
 const AUDIO_VOLUME_MAX_PERCENT: u16 = 400;
+const HIGH_SPEED_AUDIO_THRESHOLD_DEFAULT: u16 = 4;
+const HIGH_SPEED_AUDIO_THRESHOLD_MIN: u16 = 1;
+const HIGH_SPEED_AUDIO_THRESHOLD_MAX: u16 = 100;
 const READ_AHEAD_REAL_SECONDS: f64 = 5.0;
 const DUAL_MPV_PRELOAD_DEFAULT_SECONDS: u16 = 30;
 const DUAL_MPV_PRELOAD_MIN_SECONDS: u16 = 5;
@@ -42,6 +45,14 @@ fn dual_mpv_preload_default() -> bool {
 
 fn audio_volume_default() -> u16 {
     AUDIO_VOLUME_DEFAULT_PERCENT
+}
+
+fn high_speed_audio_disable_default() -> bool {
+    true
+}
+
+fn high_speed_audio_threshold_default() -> u16 {
+    HIGH_SPEED_AUDIO_THRESHOLD_DEFAULT
 }
 
 fn dual_mpv_preload_seconds_default() -> u16 {
@@ -73,6 +84,10 @@ struct PlaybackPositionState {
     four_pane_skip_threshold: u16,
     #[serde(default = "audio_volume_default")]
     audio_volume_percent: u16,
+    #[serde(default = "high_speed_audio_disable_default")]
+    high_speed_audio_disable: bool,
+    #[serde(default = "high_speed_audio_threshold_default")]
+    high_speed_audio_threshold: u16,
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -163,6 +178,8 @@ struct DecodeOptionsPopupResult {
     dual_mpv_preload_seconds: Option<u16>,
     magnified_skip_threshold: Option<u16>,
     four_pane_skip_threshold: Option<u16>,
+    high_speed_audio_disable: Option<bool>,
+    high_speed_audio_threshold: Option<u16>,
 }
 
 pub struct PlayerApp {
@@ -193,6 +210,8 @@ pub struct PlayerApp {
     magnified_full_quality: bool,
     magnified_skip_threshold: u16,
     four_pane_skip_threshold: u16,
+    high_speed_audio_disable: bool,
+    high_speed_audio_threshold: u16,
     dual_mpv_preload_enabled: bool,
     dual_mpv_preload_seconds: u16,
     audio_volume_percent: u16,
@@ -277,6 +296,18 @@ impl PlayerApp {
                 .map(|state| state.four_pane_skip_threshold)
                 .unwrap_or_else(four_pane_skip_threshold_default)
                 .clamp(FOUR_PANE_SKIP_THRESHOLD_MIN, FOUR_PANE_SKIP_THRESHOLD_MAX),
+            high_speed_audio_disable: startup_state
+                .as_ref()
+                .map(|state| state.high_speed_audio_disable)
+                .unwrap_or_else(high_speed_audio_disable_default),
+            high_speed_audio_threshold: startup_state
+                .as_ref()
+                .map(|state| state.high_speed_audio_threshold)
+                .unwrap_or_else(high_speed_audio_threshold_default)
+                .clamp(
+                    HIGH_SPEED_AUDIO_THRESHOLD_MIN,
+                    HIGH_SPEED_AUDIO_THRESHOLD_MAX,
+                ),
             dual_mpv_preload_enabled: startup_state
                 .as_ref()
                 .map(|state| state.dual_mpv_preload_enabled)
@@ -648,7 +679,7 @@ impl PlayerApp {
     }
 
     fn load_at_cursor(&mut self) {
-        self.load_at_cursor_mode(true);
+        self.load_at_cursor_mode(true, [false; 4]);
     }
 
     fn retry_lane(&mut self, lane: usize) {
@@ -702,7 +733,7 @@ impl PlayerApp {
         }
     }
 
-    fn load_at_cursor_mode(&mut self, serialize: bool) {
+    fn load_at_cursor_mode(&mut self, serialize: bool, force_reload_lanes: [bool; 4]) {
         if serialize {
             self.cancel_read_ahead();
             self.cancel_standby_preloads(true);
@@ -783,7 +814,10 @@ impl PlayerApp {
             let can_replace_seek =
                 matches!(old_state, PaneLoadState::Ready | PaneLoadState::GapHold)
                     || in_flight_actions[lane] == Some(LaneAction::Seek);
-            let action = if same_file && can_replace_seek {
+            // A seek keeps the current video decoder alive. Reopen the file
+            // when the skip-frame policy changed so the decoder receives the
+            // new file-local option during load.
+            let action = if same_file && can_replace_seek && !force_reload_lanes[lane] {
                 LaneAction::Seek
             } else {
                 LaneAction::Load
@@ -820,13 +854,16 @@ impl PlayerApp {
                     .segment
                     .as_ref()
                     .expect("load request has a segment");
+                let skip_non_keyframes = self.lane_skips_non_keyframes(lane);
                 player.set_volume(self.lane_audio_volume(lane));
                 player.load(
                     &segment.path,
                     request.offset_secs,
                     paused || self.lane_should_pause(lane),
+                    self.audio_decoding_enabled(),
+                    skip_non_keyframes,
                 );
-                player.set_speed(self.speed, self.lane_skips_non_keyframes(lane));
+                player.set_speed(self.speed, skip_non_keyframes);
             }
             LaneAction::Seek => {
                 if synchronized_seek {
@@ -1061,6 +1098,8 @@ impl PlayerApp {
         if lane == self.maximized_lane {
             return;
         }
+        let previous_skip_modes: [bool; 4] =
+            std::array::from_fn(|index| self.lane_skips_non_keyframes(index));
         self.cancel_read_ahead();
         let pending_promotion = self
             .standby_lane_loads
@@ -1069,6 +1108,9 @@ impl PlayerApp {
         self.cancel_standby_preloads(true);
         let was_maximized = self.maximized_lane.is_some();
         self.maximized_lane = lane;
+        let skip_mode_changes: [bool; 4] = std::array::from_fn(|index| {
+            previous_skip_modes[index] != self.lane_skips_non_keyframes(index)
+        });
         self.playback_rate_sample = None;
         self.measured_playback_speed = None;
         self.last_sync = Instant::now();
@@ -1082,7 +1124,7 @@ impl PlayerApp {
         // Returning to the four-pane view, or switching the enlarged lane,
         // resynchronizes the paused panes to the shared playhead.
         if was_maximized || pending_promotion {
-            self.load_at_cursor();
+            self.load_at_cursor_mode(true, skip_mode_changes);
         } else {
             for index in 0..self.players.len() {
                 if self.pane_load_states[index] == PaneLoadState::Ready {
@@ -1208,6 +1250,43 @@ impl PlayerApp {
                     standby.set_speed(speed, self.lane_skips_non_keyframes(lane));
                 }
             }
+        }
+        self.apply_audio_decoding_policy();
+    }
+
+    fn set_high_speed_audio_disable(&mut self, enabled: bool) {
+        if self.high_speed_audio_disable == enabled {
+            return;
+        }
+        self.high_speed_audio_disable = enabled;
+        self.apply_audio_decoding_policy();
+        self.save_playback_position();
+    }
+
+    fn set_high_speed_audio_threshold(&mut self, threshold: u16) {
+        let threshold = threshold.clamp(
+            HIGH_SPEED_AUDIO_THRESHOLD_MIN,
+            HIGH_SPEED_AUDIO_THRESHOLD_MAX,
+        );
+        if self.high_speed_audio_threshold == threshold {
+            return;
+        }
+        self.high_speed_audio_threshold = threshold;
+        self.apply_audio_decoding_policy();
+        self.save_playback_position();
+    }
+
+    fn audio_decoding_enabled(&self) -> bool {
+        !self.high_speed_audio_disable || self.speed < self.high_speed_audio_threshold as f64
+    }
+
+    fn apply_audio_decoding_policy(&self) {
+        let enabled = self.audio_decoding_enabled();
+        for player in &self.players {
+            player.set_audio_decoding_enabled(enabled);
+        }
+        for standby in self.standby_players.iter().flatten() {
+            standby.set_audio_decoding_enabled(false);
         }
     }
 
@@ -1628,7 +1707,7 @@ impl PlayerApp {
             standby.set_video_view(view);
             standby.set_speed(1.0, false);
             standby.set_half_resolution_output(self.lane_half_resolution_output(lane));
-            standby.load(&segment.path, 0.0, true);
+            standby.load(&segment.path, 0.0, true, false, false);
             self.standby_lane_loads[lane] = Some(StandbyLaneLoad {
                 path: segment.path.clone(),
                 segment,
@@ -1906,12 +1985,15 @@ impl PlayerApp {
         let active_view = self.players[lane].status().video_view;
         self.players[lane].set_paused(true);
         self.players[lane].set_volume(0);
+        self.players[lane].set_audio_decoding_enabled(false);
         next_player.set_paused(true);
         next_player.set_volume(0);
+        next_player.set_audio_decoding_enabled(false);
         next_player.set_video_view(active_view);
         std::mem::swap(&mut self.players[lane], &mut next_player);
         next_player.set_paused(true);
         next_player.set_volume(0);
+        next_player.set_audio_decoding_enabled(false);
         self.standby_players[lane] = Some(next_player);
         self.active_player_slots[lane] = 1 - self.active_player_slots[lane];
 
@@ -1919,6 +2001,7 @@ impl PlayerApp {
         self.players[lane].set_half_resolution_output(self.lane_half_resolution_output(lane));
         self.players[lane].set_video_view(active_view);
         self.players[lane].set_volume(self.lane_audio_volume(lane));
+        self.players[lane].set_audio_decoding_enabled(self.audio_decoding_enabled());
         if offset_secs.abs() <= 0.5 && offset_secs > 0.05 {
             self.players[lane].seek_fast(offset_secs);
         }
@@ -2594,12 +2677,14 @@ impl PlayerApp {
     fn show_decode_options_viewport(&mut self, ctx: &egui::Context, anchor_rect: Rect) {
         let viewport_id = egui::ViewportId::from_hash_of("decode-options-floating");
         let builder =
-            self.floating_popup_builder(ctx, anchor_rect, Vec2::new(380.0, 340.0), "解码选项");
+            self.floating_popup_builder(ctx, anchor_rect, Vec2::new(380.0, 410.0), "解码选项");
         let mut skip_non_keyframes = self.high_speed_skip_non_keyframes;
         let mut half_resolution = self.half_resolution_output;
         let mut full_quality = self.magnified_full_quality;
         let mut magnified_skip_threshold = self.magnified_skip_threshold;
         let mut four_pane_skip_threshold = self.four_pane_skip_threshold;
+        let mut high_speed_audio_disable = self.high_speed_audio_disable;
+        let mut high_speed_audio_threshold = self.high_speed_audio_threshold;
         let mut dual_mpv_preload = self.dual_mpv_preload_enabled;
         let mut dual_mpv_preload_seconds = self.dual_mpv_preload_seconds;
 
@@ -2680,6 +2765,33 @@ impl PlayerApp {
                         );
                     });
                     ui.separator();
+                    let audio_disable =
+                        ui.checkbox(&mut high_speed_audio_disable, "高速停用音频解码");
+                    if audio_disable.changed() {
+                        result.high_speed_audio_disable = Some(high_speed_audio_disable);
+                    }
+                    audio_disable.on_hover_text(
+                        "播放速度达到下方阈值时，MPV 使用 aid=no 禁用音轨，不只把音量设为 0；降低速度后恢复自动音轨。",
+                    );
+                    ui.horizontal(|ui| {
+                        ui.label("音频停用阈值");
+                        let threshold = ui.add(
+                            egui::DragValue::new(&mut high_speed_audio_threshold)
+                                .range(
+                                    HIGH_SPEED_AUDIO_THRESHOLD_MIN
+                                        ..=HIGH_SPEED_AUDIO_THRESHOLD_MAX,
+                                )
+                                .speed(1.0)
+                                .suffix("×"),
+                        );
+                        if threshold.changed() {
+                            result.high_speed_audio_threshold = Some(high_speed_audio_threshold);
+                        }
+                        threshold.on_hover_text(
+                            "达到或超过此倍率时不解码音频。默认 4×，范围 1–100×，设置会保存。",
+                        );
+                    });
+                    ui.separator();
                     let dual = ui.checkbox(
                         &mut dual_mpv_preload,
                         "实验：双 MPV 预载下一片段",
@@ -2724,6 +2836,12 @@ impl PlayerApp {
         }
         if let Some(threshold) = result.four_pane_skip_threshold {
             self.set_four_pane_skip_threshold(threshold);
+        }
+        if let Some(enabled) = result.high_speed_audio_disable {
+            self.set_high_speed_audio_disable(enabled);
+        }
+        if let Some(threshold) = result.high_speed_audio_threshold {
+            self.set_high_speed_audio_threshold(threshold);
         }
         if let Some(enabled) = result.dual_mpv_preload_enabled {
             self.set_dual_mpv_preload_enabled(enabled);
@@ -2875,6 +2993,13 @@ impl PlayerApp {
                             ""
                         }
                     ));
+                    if !self.audio_decoding_enabled() {
+                        ui.colored_label(Color32::LIGHT_GRAY, "高速音频已停用")
+                            .on_hover_text(format!(
+                                "当前 {:.2}× 已达到音频停用阈值 {:.0}×；MPV 不选择音轨。降低速度后会按独听设置恢复。",
+                                self.speed, self.high_speed_audio_threshold
+                            ));
+                    }
                     if self.dual_mpv_preload_enabled {
                         ui.separator();
                         ui.colored_label(Color32::LIGHT_BLUE, self.dual_mpv_summary());
@@ -3404,10 +3529,15 @@ impl PlayerApp {
                     ui.colored_label(Color32::LIGHT_BLUE, self.dual_mpv_lane_status(lane))
                         .on_hover_text("显示本路下一录像片段的双 MPV 与系统文件预读状态");
                 }
-                if ui
-                    .selectable_label(self.audio_lane == Some(lane), "独听")
-                    .clicked()
-                {
+                let audio_response = ui.selectable_label(self.audio_lane == Some(lane), "独听");
+                let audio_clicked = audio_response.clicked();
+                if !self.audio_decoding_enabled() {
+                    audio_response.on_hover_text(format!(
+                        "当前 {:.2}× 达到音频停用阈值 {:.0}×，MPV 不解码音轨。此处仍可选择独听声道，降速后自动恢复。",
+                        self.speed, self.high_speed_audio_threshold
+                    ));
+                }
+                if audio_clicked {
                     let next = (self.audio_lane != Some(lane)).then_some(lane);
                     self.set_audio_lane(next);
                 }
@@ -3599,6 +3729,8 @@ impl PlayerApp {
             magnified_skip_threshold: self.magnified_skip_threshold,
             four_pane_skip_threshold: self.four_pane_skip_threshold,
             audio_volume_percent: self.audio_volume_percent,
+            high_speed_audio_disable: self.high_speed_audio_disable,
+            high_speed_audio_threshold: self.high_speed_audio_threshold,
         };
         let Ok(bytes) = serde_json::to_vec_pretty(&state) else {
             return;

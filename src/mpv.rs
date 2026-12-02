@@ -63,6 +63,7 @@ pub struct MpvPlayer {
     status: Arc<Mutex<PlayerStatus>>,
     child: Arc<Mutex<Option<Child>>>,
     shutdown: Arc<AtomicBool>,
+    audio_decoding_enabled: AtomicBool,
 }
 
 impl MpvPlayer {
@@ -164,6 +165,7 @@ impl MpvPlayer {
             status,
             child,
             shutdown,
+            audio_decoding_enabled: AtomicBool::new(true),
         })
     }
 
@@ -174,12 +176,26 @@ impl MpvPlayer {
             .unwrap_or_default()
     }
 
-    pub fn load(&self, path: &Path, offset_secs: f64, paused: bool) {
+    pub fn load(
+        &self,
+        path: &Path,
+        offset_secs: f64,
+        paused: bool,
+        audio_enabled: bool,
+        skip_non_keyframes: bool,
+    ) {
         let path = path.to_string_lossy().to_string();
+        self.audio_decoding_enabled
+            .store(audio_enabled, Ordering::Release);
         let options = json!({
             "start": format!("{:.3}", offset_secs.max(0.0)),
             "pause": if paused { "yes" } else { "no" },
-            "aid": "auto"
+            "aid": if audio_enabled { "auto" } else { "no" },
+            "vd-lavc-skipframe": if skip_non_keyframes {
+                "nonkey"
+            } else {
+                "default"
+            }
         });
         self.send(json!({
             "command": ["loadfile", path, "replace", -1, options]
@@ -254,6 +270,14 @@ impl MpvPlayer {
         self.send(json!({
             "command": ["set_property", "volume", volume_percent]
         }));
+    }
+
+    pub fn set_audio_decoding_enabled(&self, enabled: bool) {
+        if self.audio_decoding_enabled.swap(enabled, Ordering::AcqRel) != enabled {
+            self.send(json!({
+                "command": ["set_property", "aid", if enabled { "auto" } else { "no" }]
+            }));
+        }
     }
 
     pub fn seek(&self, offset_secs: f64) {
